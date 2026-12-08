@@ -30,9 +30,14 @@
  *      屏蔽来源。TCP 在 accept 后立刻回 RST，UDP 在新建会话前直接丢弃。
  *      平时只查新连接；一条规则刚建立时会先扫一次连接表，把命中的已建立
  *      连接立刻 RST，然后回落到只查新连接。
- *   7. BT 反吸血（全局开关）：同一个 IP 只要同时保持 2 条及以上入站连接
- *      （换源端口、连不同映射端口都算），就自动把这个 IP 加入黑名单（备注
- *      "BT反吸血程序封禁"），并把它已经建立的连接立刻 RST 掉。
+ *   7. BT 反吸血（每条映射独立开关）：同一个 IP 同时保持 2 条及以上入站 TCP
+ *      连接（换源端口、连不同开了开关的映射端口都算）就自动把这个 IP 加入
+ *      黑名单（备注 "BT反吸血程序封禁"），并把它已经建立的连接立刻 RST 掉。
+ *      主窗口按钮显示当前选中映射的开关状态：BT反吸血：开 / BT反吸血：关。
+ *   8. 外部端口检查：输入一个本地端口，用这个端口向 STUN 服务器发一次
+ *      Binding Request，把查到的外部端口显示在界面上。只做查询，不创建映射，
+ *      不写配置；端口已被本程序映射占用时，UDP 直接报告该映射记录的公网端点，
+ *      TCP 走一条同端口的临时连接探测。
  *
  * 说明: 本程序不做 NAT 类型检测。仅适用于映射行为与过滤行为
  *       均为 EndpointIndependent 的无公网 IP 用户。
@@ -93,7 +98,7 @@
 #  define NAT_PLATFORM_NOTE L"本版本适用于 Windows Vista x64+。"
 
 #define APP_NAME            NAT_PRODUCT
-#define APP_VERSION         L"1.1.1"
+#define APP_VERSION         L"1.2.1"
 #define APP_TITLE           NAT_PRODUCT L" - NAT 穿透映射助手"
 
 #define NAT_WNDCLASS_MAIN   NAT_PRODUCT L"WindowClass"
@@ -103,6 +108,18 @@
 #define DEFAULT_STUN_HOST   L"106.55.38.133"
 #define DEFAULT_STUN_PORT   60887
 #define DEFAULT_BACKEND_HOST L"127.0.0.1"
+
+/* 主窗口 BT 反吸血开关按钮的两种文案。之前用“BT 反吸血(选中)：开”这种长文案，
+   100px 的按钮放不下，文字被裁掉；用户要求只保留开/关两个状态。 */
+#define BT_TOGGLE_ON_TEXT       L"BT反吸血：开"
+#define BT_TOGGLE_OFF_TEXT      L"BT反吸血：关"
+
+/* 外部端口检查 */
+#define PORTCHECK_IDLE_TEXT     L"—"
+#define PORTCHECK_BUSY_TEXT     L"检查中…"
+#define PORTCHECK_FAIL_TEXT     L"失败（见日志）"
+#define STUN_PROBE_ATTEMPTS     3
+#define STUN_PROBE_ATTEMPT_MS   1400ULL
 
 #define UDP_KEEPALIVE_MS    30000ULL
 /* 实测 STUN 服务器在空闲 60 秒后回 RST；RST 一到运营商 NAT 立刻删映射、
@@ -146,6 +163,7 @@
 
 #define WM_APP_LOG          (WM_APP + 1)
 #define WM_APP_REFRESH      (WM_APP + 2)
+#define WM_APP_PORTCHECK    (WM_APP + 3)   /* 外部端口检查线程 -> 主窗口 */
 
 #define IDC_HINT            1001
 #define IDC_STUN_LABEL      1002
@@ -192,6 +210,15 @@
 #define IDC_BLACKRULELIST   1042
 #define IDC_BLACKSTATUS     1043
 #define IDC_BTTOGGLE        1044
+#define IDC_NOTIFY_LABEL    1045
+#define IDC_NOTIFY          1046
+#define IDC_NOTIFYAPPLY     1047
+#define IDC_BTGUARD         1048
+#define IDC_PORTCHECK_LABEL  1049
+#define IDC_PORTCHECK_PORT   1050
+#define IDC_PORTCHECK_BTN    1051
+#define IDC_PORTCHECK_RESULT 1052
+#define IDC_PORTCHECK_PROTO  1053   /* 检查协议：UDP / TCP */
 #define BLACK_TIMER_ID      3
 
 typedef enum _MAP_PROTO {
@@ -264,10 +291,12 @@ struct _NAT_MAPPING {
     int mapping_ok;
     int proxy_protocol;             /* 向服务传递真实源地址 */
     int proxy_v1;                   /* 同时写一份 v1 文本头（给老服务用） */
+    int bt_guard;                   /* 该映射启用 BT 反吸血（仅 TCP 有意义，默认 0） */
     int use_upnp;                   /* 创建时是否勾选 UPnP */
     int upnp_mapped;                /* UPnP 映射已建立（受 g_cs 保护） */
     USHORT upnp_ext_port;           /* UPnP 外部端口（受 g_cs 保护） */
     WCHAR upnp_ext_ip[64];          /* UPnP 外部 IP（受 g_cs 保护） */
+    WCHAR notify_script[MAX_PATH];  /* 用户指定的通知脚本；空=按端口自动查找 */
     TCP_CONN *conns;                /* 受 g_cs 保护 */
     int conn_count;                 /* 受 g_cs 保护 */
     CONN_VIEW udp_view[MAX_UDP_SESSIONS]; /* UDP 会话快照，受 g_cs 保护 */
@@ -323,6 +352,10 @@ static HWND g_hwndProxyV1 = NULL;
 static HWND g_hwndProxyHint = NULL;
 static HWND g_hwndNameLabel = NULL;
 static HWND g_hwndName = NULL;
+static HWND g_hwndNotifyLabel = NULL; /* 新建映射表单：通知脚本 */
+static HWND g_hwndNotify = NULL;
+static HWND g_hwndNotifyApply = NULL;
+static HWND g_hwndBtGuard = NULL;     /* 新建映射表单：启用 BT 反吸血 */
 static HWND g_hwndAdd = NULL;
 static HWND g_hwndAddHint = NULL;
 static HWND g_hwndList = NULL;
@@ -348,9 +381,17 @@ static HWND g_hwndBlackDel = NULL;
 static HWND g_hwndBlackClear = NULL;
 static HWND g_hwndBlackRuleList = NULL;
 static HWND g_hwndBlackStatus = NULL;
-/* BT 反吸血总开关：全局一份，主窗口按钮切换，改完立即对已建立连接生效 */
-static int g_btGuard = 0;
+/* BT 反吸血改成“每个映射一个开关”（NAT_MAPPING.bt_guard），主窗口按钮
+   只切换当前选中映射；黑名单规则也可以按映射作用域（BLACK_RULE.map_id）。 */
 static HWND g_hwndBtToggle = NULL;    /* 主窗口上的 BT 反吸血开关按钮 */
+
+/* 外部端口检查：输入端口 + 检查按钮 + 结果显示（结果只读） */
+static HWND g_hwndPortCheckLabel = NULL;
+static HWND g_hwndPortCheckPort = NULL;
+static HWND g_hwndPortCheckProto = NULL;   /* 检查用协议：UDP / TCP */
+static HWND g_hwndPortCheckBtn = NULL;
+static HWND g_hwndPortCheckResult = NULL;
+static volatile LONG g_portCheckBusy = 0;   /* 同一时刻只允许一个检查在跑 */
 
 static HFONT g_hFont = NULL;
 static int g_fontOwned = 0;
@@ -1307,6 +1348,7 @@ typedef struct _BLACK_RULE {
     unsigned char hi[4];            /* 闭区间终点 */
     WCHAR text[BLACK_TEXT_CCH];     /* 用户输入原文，列表里原样显示 */
     WCHAR note[BLACK_TEXT_CCH];     /* 备注：程序自动加的规则写明来源，手工规则为空 */
+    int map_id;                     /* 0=全局，>0=仅对该映射的入站连接生效 */
     unsigned long hits;             /* 命中次数（受 g_cs 保护） */
 } BLACK_RULE;
 
@@ -1550,7 +1592,7 @@ static BOOL ParseBlackRule(const WCHAR *rule, unsigned char lo[4],
 }
 
 /* 连接建立时调用一次。命中返回 TRUE，并给对应规则累加命中数 */
-static BOOL BlacklistMatchAddress(const void *addr)
+static BOOL BlacklistMatchAddress(const void *addr, int map_id)
 {
     const unsigned char *a = (const unsigned char *)addr;
     int i;
@@ -1562,6 +1604,9 @@ static BOOL BlacklistMatchAddress(const void *addr)
     for (i = 0; i < g_blackCount; ++i) {
         BLACK_RULE *r = &g_black[i];
 
+        /* 全局规则（map_id=0）对所有映射生效；按映射作用域的规则只拦它自己 */
+        if (r->map_id != 0 && r->map_id != map_id)
+            continue;
         if (memcmp(a, r->lo, 4) < 0)
             continue;
         if (memcmp(a, r->hi, 4) > 0)
@@ -1608,13 +1653,15 @@ static void BtFormatIp(const unsigned char ip[4], WCHAR *buf, size_t cch)
 }
 
 /* 地址是否已经被某条规则覆盖；只查表，不计命中数 */
-static BOOL BlackRuleCovers(const unsigned char ip[4])
+static BOOL BlackRuleCovers(const unsigned char ip[4], int map_id)
 {
     int i;
     BOOL hit = FALSE;
 
     EnterCriticalSection(&g_cs);
     for (i = 0; i < g_blackCount; ++i) {
+        if (g_black[i].map_id != 0 && g_black[i].map_id != map_id)
+            continue;
         if (memcmp(ip, g_black[i].lo, 4) >= 0 &&
             memcmp(ip, g_black[i].hi, 4) <= 0) {
             hit = TRUE;
@@ -1630,7 +1677,7 @@ static BOOL BlackRuleCovers(const unsigned char ip[4])
    shutdown，中继线程随后 closesocket 时发出去的就是 RST 而不是 FIN。
    调用者不能持有 g_cs。 */
 static int RstConnectionsInRange(const unsigned char lo[4],
-                                 const unsigned char hi[4])
+                                 const unsigned char hi[4], int map_id)
 {
     NAT_MAPPING *m;
     int killed = 0;
@@ -1638,6 +1685,10 @@ static int RstConnectionsInRange(const unsigned char lo[4],
     EnterCriticalSection(&g_cs);
     for (m = g_maps; m != NULL; m = m->next) {
         TCP_CONN *c;
+
+        /* map_id=0：全表（手工规则）；>0：只断这个映射自己的连接 */
+        if (map_id != 0 && m->id != map_id)
+            continue;
 
         for (c = m->conns; c != NULL; c = c->next) {
             const unsigned char *p = (const unsigned char *)&c->peer_addr.sin_addr.s_addr;
@@ -1664,17 +1715,23 @@ static int RstConnectionsInRange(const unsigned char lo[4],
 
 /* 封禁一个 IP：写一条 /32 规则（已被别的规则覆盖就不重复写），然后立刻
    把它现有的连接全部 RST。返回 TRUE 表示这次真的写进去了。 */
-static BOOL BtBanIp(const unsigned char ip[4], const WCHAR *how)
+static BOOL BtBanIp(const unsigned char ip[4], const WCHAR *how, int map_id)
 {
     unsigned char lo[4];
     unsigned char hi[4];
     WCHAR text[32];
+    WCHAR noteText[BLACK_TEXT_CCH];
     BOOL added = FALSE;
     int killed;
 
     memcpy(lo, ip, 4);
     memcpy(hi, ip, 4);
     BtFormatIp(ip, text, sizeof(text) / sizeof(text[0]));
+    if (map_id > 0)
+        WPrintf(noteText, sizeof(noteText) / sizeof(noteText[0]),
+                L"%s（映射#%d）", BT_BAN_NOTE, map_id);
+    else
+        CopyW(noteText, sizeof(noteText) / sizeof(noteText[0]), BT_BAN_NOTE);
 
     EnterCriticalSection(&g_cs);
     if (g_blackCount < BLACK_MAX_RULES) {
@@ -1682,6 +1739,9 @@ static BOOL BtBanIp(const unsigned char ip[4], const WCHAR *how)
         BOOL dup = FALSE;
 
         for (i = 0; i < g_blackCount; ++i) {
+            /* 只看同作用域的规则：别的映射的封禁不能顶替本映射的封禁 */
+            if (g_black[i].map_id != 0 && g_black[i].map_id != map_id)
+                continue;
             if (memcmp(g_black[i].lo, lo, 4) >= 0 &&
                 memcmp(g_black[i].hi, hi, 4) <= 0) {
                 dup = TRUE;
@@ -1695,7 +1755,8 @@ static BOOL BtBanIp(const unsigned char ip[4], const WCHAR *how)
             memcpy(r->lo, lo, 4);
             memcpy(r->hi, hi, 4);
             CopyW(r->text, sizeof(r->text) / sizeof(r->text[0]), text);
-            CopyW(r->note, sizeof(r->note) / sizeof(r->note[0]), BT_BAN_NOTE);
+            CopyW(r->note, sizeof(r->note) / sizeof(r->note[0]), noteText);
+            r->map_id = map_id;
             ++g_blackCount;
             InterlockedIncrement(&g_blackVersion);
             added = TRUE;
@@ -1703,16 +1764,16 @@ static BOOL BtBanIp(const unsigned char ip[4], const WCHAR *how)
     }
     LeaveCriticalSection(&g_cs);
 
-    /* 规则一建立就扫一次连接表，把已经连着的立刻掐断 */
-    killed = RstConnectionsInRange(lo, hi);
+    /* 规则一建立就扫一次连接表，把已经连着的立刻掐断（只掐作用域内的映射） */
+    killed = RstConnectionsInRange(lo, hi, map_id);
 
     if (added) {
         if (how != NULL && how[0] != L'\0')
             AddLog(L"BT 反吸血: %s %s，已封禁（备注：%s）",
-                   text, how, BT_BAN_NOTE);
+                   text, how, noteText);
         else
             AddLog(L"BT 反吸血: %s 同时存在多条入站连接，已封禁（备注：%s）",
-                   text, BT_BAN_NOTE);
+                   text, noteText);
         if (killed > 0)
             AddLog(L"黑名单规则已建立: %s，已立即 RST 掉 %d 条已建立连接",
                    text, killed);
@@ -1722,77 +1783,80 @@ static BOOL BtBanIp(const unsigned char ip[4], const WCHAR *how)
     return added;
 }
 
-/* 扫一遍连接表：同一 IP 出现在 >=2 个不同的（开了开关的）本地端口上就封禁。
-   每秒由主窗口定时器调用一次；没有开关端口时几乎不花时间。 */
-/* 扫一遍连接表：同一个 IP 同时挂着 >=2 条入站连接就封禁。
-   每秒由主窗口定时器调用一次；开关关着时一次循环都不进。 */
+/* 扫一遍连接表：同一个 IP 同时在 >=2 条“开了反吸血”的映射连接上出现就封禁。
+   计数范围 = 所有 bt_guard=1 的映射之和（保留“跨映射端口也算重复”的既有行为）。
+   每秒由主窗口定时器调用一次；没有开启的映射时一次循环都不进。
+   封禁规则记到最后一条连接所在的映射名下（map_id），只影响该映射的新连接。 */
 static void BtGuardScanOnce(void)
 {
     unsigned char ips[BT_MAX_TRACK][4];
     int counts[BT_MAX_TRACK];
+    int ids[BT_MAX_TRACK];
     int trackCount = 0;
     NAT_MAPPING *m;
-    BOOL enabled;
     int i;
 
     EnterCriticalSection(&g_cs);
-    enabled = g_btGuard ? TRUE : FALSE;
-    if (enabled) {
-        for (m = g_maps; m != NULL; m = m->next) {
-            TCP_CONN *c;
+    for (m = g_maps; m != NULL; m = m->next) {
+        TCP_CONN *c;
 
-            for (c = m->conns; c != NULL; c = c->next) {
-                const unsigned char *p =
-                    (const unsigned char *)&c->peer_addr.sin_addr.s_addr;
-                int found = -1;
-                int k;
+        if (!m->bt_guard)
+            continue;
+        for (c = m->conns; c != NULL; c = c->next) {
+            const unsigned char *p =
+                (const unsigned char *)&c->peer_addr.sin_addr.s_addr;
+            int found = -1;
+            int k;
 
-                if (InterlockedCompareExchange(&c->closing, 0, 0) != 0)
-                    continue;
-                for (k = 0; k < trackCount; ++k) {
-                    if (memcmp(ips[k], p, 4) == 0) {
-                        found = k;
-                        break;
-                    }
+            if (InterlockedCompareExchange(&c->closing, 0, 0) != 0)
+                continue;
+            for (k = 0; k < trackCount; ++k) {
+                if (memcmp(ips[k], p, 4) == 0) {
+                    found = k;
+                    break;
                 }
-                if (found < 0) {
-                    if (trackCount >= BT_MAX_TRACK)
-                        continue;
-                    found = trackCount++;
-                    memcpy(ips[found], p, 4);
-                    counts[found] = 0;
-                }
-                ++counts[found];
             }
+            if (found < 0) {
+                if (trackCount >= BT_MAX_TRACK)
+                    continue;
+                found = trackCount++;
+                memcpy(ips[found], p, 4);
+                counts[found] = 0;
+            }
+            ids[found] = m->id;
+            ++counts[found];
         }
     }
     LeaveCriticalSection(&g_cs);
 
-    if (!enabled)
-        return;
     for (i = 0; i < trackCount; ++i) {
-        if (counts[i] >= 2 && !BlackRuleCovers(ips[i]))
-            BtBanIp(ips[i], NULL);
+        if (counts[i] >= 2 && !BlackRuleCovers(ips[i], ids[i]))
+            BtBanIp(ips[i], NULL, ids[i]);
     }
 }
 
-/* accept 时的新连接检查：这个 IP 已经在别的开关端口上连着就直接拒绝。
-   命中会顺手封禁这个 IP（封禁里已经包含“把已建立连接 RST 掉”这一步）。 */
-/* accept 时的新连接检查：这个 IP 只要已经连着一条，就直接拒绝。
-   命中会顺手封禁这个 IP（封禁里已经包含“把已建立连接 RST 掉”这一步）。 */
-static BOOL BtGuardReject(const SOCKADDR_IN *peer)
+/* accept 时的新连接检查：本映射没开反吸血就直接放行；开了的话，这个 IP 只要
+   已经在别的“开了反吸血”的映射上连着就拒绝。命中会顺手封禁这个 IP（只作用于
+   本映射；封禁里已经包含“把已建立连接 RST 掉”这一步）。 */
+static BOOL BtGuardReject(const NAT_MAPPING *self, const SOCKADDR_IN *peer)
 {
-    const unsigned char *ip = (const unsigned char *)&peer->sin_addr.s_addr;
+    const unsigned char *ip;
     unsigned char copy[4];
     BOOL reject = FALSE;
 
+    if (self == NULL || peer == NULL || !self->bt_guard)
+        return FALSE;
+    ip = (const unsigned char *)&peer->sin_addr.s_addr;
+
     EnterCriticalSection(&g_cs);
-    if (g_btGuard) {
+    {
         NAT_MAPPING *x;
 
         for (x = g_maps; x != NULL && !reject; x = x->next) {
             TCP_CONN *c;
 
+            if (!x->bt_guard)
+                continue;
             for (c = x->conns; c != NULL; c = c->next) {
                 const unsigned char *p =
                     (const unsigned char *)&c->peer_addr.sin_addr.s_addr;
@@ -1810,7 +1874,7 @@ static BOOL BtGuardReject(const SOCKADDR_IN *peer)
 
     if (reject) {
         memcpy(copy, ip, 4);
-        BtBanIp(copy, L"已有连接又连入一条新连接");
+        BtBanIp(copy, L"已有连接又连入一条新连接", self->id);
     }
     return reject;
 }
@@ -1965,6 +2029,133 @@ static BOOL TcpStunQueryShared(USHORT port, const SOCKADDR_IN *stun,
     ok = TcpStunExchange(s, out, err, errCch);
     closesocket(s);
     return ok;
+}
+
+/* 从指定本地端口向 STUN 服务器发 Binding Request，取回该端口的公网端点。
+   用于“外部端口检查”：socket 就绑在用户输入的端口上，NAT 为这个端口建立
+   （或复用）映射，STUN 回包里的端口就是外部端口。
+   探测完关闭 socket：该端口若本来没有被映射使用，NAT 表项随后过期，
+   所以结果只代表探测当时的状态，不会长期占着端口。 */
+static BOOL StunProbeUdpPort(USHORT local_port, const SOCKADDR_IN *stun,
+                             STUN_RESULT *out, WCHAR *err, size_t errCch)
+{
+    SOCKET s;
+    SOCKADDR_IN local;
+    unsigned char req[20];
+    unsigned char tid[12];
+    unsigned char buf[2048];
+    BOOL exclusive = TRUE;
+    BOOL got = FALSE;
+    int attempt;
+    int lastError = 0;
+
+    if (out == NULL || stun == NULL)
+        return FALSE;
+    if (err != NULL && errCch > 0)
+        err[0] = L'\0';
+
+    s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+        WCHAR e[128];
+
+        FormatWsaError(WSAGetLastError(), e, sizeof(e) / sizeof(e[0]));
+        WPrintf(err, errCch, L"创建 UDP socket 失败: %s", e);
+        return FALSE;
+    }
+    /* 端口被别的程序占用时明确失败，不共享端口去拿别人的映射。
+       老系统（NT4/9x）没有这个选项，setsockopt 失败就忽略，bind 仍会报错。 */
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+               (const char *)&exclusive, sizeof(exclusive));
+
+    ZeroMemory(&local, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = htons(local_port);
+    if (bind(s, (const SOCKADDR *)&local, (int)sizeof(local)) == SOCKET_ERROR) {
+        int be = WSAGetLastError();
+        WCHAR e[128];
+
+        FormatWsaError(be, e, sizeof(e) / sizeof(e[0]));
+        WPrintf(err, errCch, L"绑定本地端口 %u 失败: %s",
+                (unsigned)local_port, e);
+        closesocket(s);
+        return FALSE;
+    }
+
+    for (attempt = 0; attempt < STUN_PROBE_ATTEMPTS && !got; ++attempt) {
+        ULONGLONG deadline;
+
+        BuildStunRequest(req, tid);
+        if (sendto(s, (const char *)req, (int)sizeof(req), 0,
+                   (const SOCKADDR *)stun, (int)sizeof(*stun)) == SOCKET_ERROR) {
+            lastError = WSAGetLastError();
+            if (lastError == WSAEINTR)
+                continue;
+            break;
+        }
+
+        deadline = NowMs64() + STUN_PROBE_ATTEMPT_MS;
+        for (;;) {
+            SOCKADDR_IN from;
+            int fromLen = (int)sizeof(from);
+            ULONGLONG now = NowMs64();
+            ULONGLONG remain;
+            DWORD timeout;
+            int n;
+
+            if (now >= deadline)
+                break;
+            remain = deadline - now;
+            if (remain > 1000ULL)
+                remain = 1000ULL;
+            timeout = (DWORD)remain;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
+                       (const char *)&timeout, sizeof(timeout));
+
+            n = recvfrom(s, (char *)buf, (int)sizeof(buf), 0,
+                         (SOCKADDR *)&from, &fromLen);
+            if (n == SOCKET_ERROR) {
+                int re = WSAGetLastError();
+
+                if (re == WSAETIMEDOUT || re == WSAEWOULDBLOCK)
+                    break;              /* 本轮没等到，换事务 ID 再试 */
+                if (re == WSAEINTR || re == WSAECONNRESET)
+                    continue;           /* ICMP 端口不可达之类，继续等 */
+                lastError = re;
+                break;
+            }
+            if (n < 20)
+                continue;
+            /* 只认 STUN 服务器本身的回包，避免把别的来源当成结果 */
+            if (from.sin_addr.s_addr != stun->sin_addr.s_addr ||
+                from.sin_port != stun->sin_port)
+                continue;
+            if (!ParseStunResponse(buf, n, tid, out, err, errCch)) {
+                /* 有回包但解析失败是内容问题，重试也没用 */
+                closesocket(s);
+                return FALSE;
+            }
+            got = TRUE;
+            break;
+        }
+    }
+
+    closesocket(s);
+    if (got)
+        return TRUE;
+    if (err == NULL || errCch == 0 || err[0] == L'\0') {
+        WCHAR e[128];
+
+        e[0] = L'\0';
+        if (lastError != 0)
+            FormatWsaError(lastError, e, sizeof(e) / sizeof(e[0]));
+        if (e[0] != L'\0')
+            WPrintf(err, errCch, L"STUN 查询失败: %s", e);
+        else
+            WPrintf(err, errCch, L"STUN 服务器 %u 次尝试均无响应",
+                    (unsigned)STUN_PROBE_ATTEMPTS);
+    }
+    return FALSE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3307,6 +3498,206 @@ static const WCHAR *UpnpStatusText(BOOL mapped)
 }
 
 /* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* 外部端口变更通知脚本                                                */
+/* ------------------------------------------------------------------ */
+
+/* 启动一条命令行：不等待结束、不弹窗。返回值只表示进程是否成功创建。 */
+static BOOL SpawnCommandLine(const WCHAR *cmdline, const WCHAR *cwd)
+{
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    BOOL ok;
+
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    ZeroMemory(&pi, sizeof(pi));
+    ok = CreateProcessW(NULL, (LPWSTR)cmdline, NULL, NULL, FALSE, 0, NULL,
+                        cwd, &si, &pi);
+    if (!ok)
+        return FALSE;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return TRUE;
+}
+
+/* 本程序所在目录（不带结尾反斜杠）。 */
+static BOOL NotifyGetExeDir(WCHAR *dir, size_t cch)
+{
+    DWORD n;
+    WCHAR *p;
+
+    if (dir == NULL || cch < 4)
+        return FALSE;
+    n = GetModuleFileNameW(NULL, dir, (DWORD)cch);
+    if (n == 0 || n >= (DWORD)cch)
+        return FALSE;
+    p = wcsrchr(dir, L'\\');
+    if (p == NULL || p == dir)
+        return FALSE;
+    *p = L'\0';
+    return TRUE;
+}
+
+/* 把 UI 里填的通知脚本路径规范成绝对路径：相对路径按 exe 目录补全。
+   只做路径拼接，不检查文件是否存在（脚本可以稍后再生成）。 */
+static BOOL ResolveNotifyScriptPath(const WCHAR *input, WCHAR *out, size_t cch)
+{
+    WCHAR dir[MAX_PATH];
+
+    if (out == NULL || cch == 0)
+        return FALSE;
+    out[0] = L'\0';
+    if (input == NULL || input[0] == L'\0')
+        return FALSE;
+    /* 已经是绝对路径：X:... / \\server\... / //server/... 都直接用 */
+    if (input[1] == L':' ||
+        (input[0] == L'\\' && input[1] == L'\\') ||
+        (input[0] == L'/' && input[1] == L'/')) {
+        CopyW(out, cch, input);
+        return TRUE;
+    }
+    if (!NotifyGetExeDir(dir, sizeof(dir) / sizeof(dir[0]))) {
+        CopyW(out, cch, input);
+        return TRUE;
+    }
+    WPrintf(out, cch, L"%s\\%s", dir, input);
+    return TRUE;
+}
+
+/* 外部端口首次建立或发生变化时，执行同目录下的通知脚本：
+   依次尝试 <本地端口>.py / .cmd / .bat / .exe，把新的外部端口作为唯一参数传入。
+   每个映射线程各自维护 last_port，同一个端口不会重复通知。 */
+static void NotifyExternalPort(NAT_MAPPING *m, USHORT ext_port, USHORT *last_port)
+{
+    WCHAR dir[MAX_PATH];
+    WCHAR script[MAX_PATH];
+    WCHAR cmdline[1024];
+    static const WCHAR *const exts[] = { L".py", L".cmd", L".bat", L".exe" };
+    size_t i;
+    BOOL found = FALSE;
+
+    if (m == NULL || last_port == NULL || ext_port == 0)
+        return;
+    if (*last_port == ext_port)
+        return;
+    *last_port = ext_port;
+
+    if (!NotifyGetExeDir(dir, sizeof(dir) / sizeof(dir[0]))) {
+        AddLog(L"[%s] 外部端口 %u 已更新，但无法定位程序目录，跳过通知脚本",
+               m->name, (unsigned)ext_port);
+        return;
+    }
+
+    /* 用户为该映射指定的脚本优先：存在就直接用；不存在只记一条日志，再走
+       原来“按端口自动查找”的回退，不因为路径写错让通知彻底失效。 */
+    {
+        WCHAR userScript[MAX_PATH];
+
+        userScript[0] = L'\0';
+        EnterCriticalSection(&g_cs);
+        CopyW(userScript, sizeof(userScript) / sizeof(userScript[0]),
+              m->notify_script);
+        LeaveCriticalSection(&g_cs);
+        if (userScript[0] != L'\0') {
+            WCHAR resolved[MAX_PATH];
+
+            if (ResolveNotifyScriptPath(userScript, resolved,
+                                        sizeof(resolved) / sizeof(resolved[0]))) {
+                CopyW(script, sizeof(script) / sizeof(script[0]), resolved);
+                if (GetFileAttributesW(script) != INVALID_FILE_ATTRIBUTES) {
+                    found = TRUE;
+                } else {
+                    AddLog(L"[%s] 指定的通知脚本不存在: %s，回退到按端口自动查找",
+                           m->name, script);
+                }
+            }
+        }
+    }
+    {
+        USHORT want_port[2];
+        int want_count = 0;
+        int want_idx;
+
+        /* 通知脚本优先按“服务端口”命名（例如 60008.py），其次按“本地端口”命名。
+           本地监听端口可能因为防火墙只放行小端口而取 1-10，此时脚本仍按服务端口找。 */
+        want_port[want_count++] = m->backend_port;
+        if (m->local_port != m->backend_port)
+            want_port[want_count++] = m->local_port;
+        for (want_idx = 0; want_idx < want_count && !found; ++want_idx) {
+            for (i = 0; i < sizeof(exts) / sizeof(exts[0]); ++i) {
+                WPrintf(script, sizeof(script) / sizeof(script[0]),
+                        L"%s\\%u%s", dir, (unsigned)want_port[want_idx], exts[i]);
+                if (GetFileAttributesW(script) != INVALID_FILE_ATTRIBUTES) {
+                    found = TRUE;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            AddLog(L"[%s] 外部端口更新为 %u，未找到通知脚本（服务端口 %u / 本地端口 %u）",
+                   m->name, (unsigned)ext_port, (unsigned)m->backend_port,
+                   (unsigned)m->local_port);
+            return;
+        }
+    }
+
+    if (wcslen(script) < 5) {
+        AddLog(L"[%s] 通知脚本文件名太短，无法判断类型: %s", m->name, script);
+        return;
+    }
+    if (_wcsicmp(script + wcslen(script) - 4, L".exe") == 0) {
+        WPrintf(cmdline, sizeof(cmdline) / sizeof(cmdline[0]),
+                L"\"%s\" %u", script, (unsigned)ext_port);
+        if (!SpawnCommandLine(cmdline, dir)) {
+            AddLog(L"[%s] 通知脚本执行失败: %s", m->name, script);
+            return;
+        }
+    } else if (_wcsicmp(script + wcslen(script) - 4, L".cmd") == 0 ||
+               _wcsicmp(script + wcslen(script) - 4, L".bat") == 0) {
+        WPrintf(cmdline, sizeof(cmdline) / sizeof(cmdline[0]),
+                L"cmd.exe /c \"\"%s\" %u\"", script, (unsigned)ext_port);
+        if (!SpawnCommandLine(cmdline, dir)) {
+            AddLog(L"[%s] 通知脚本执行失败: %s", m->name, script);
+            return;
+        }
+    } else {
+        /* .py：先试 python.exe（PATH 里），失败再试 py.exe -3 */
+        WPrintf(cmdline, sizeof(cmdline) / sizeof(cmdline[0]),
+                L"python.exe \"%s\" %u", script, (unsigned)ext_port);
+        if (!SpawnCommandLine(cmdline, dir)) {
+            WPrintf(cmdline, sizeof(cmdline) / sizeof(cmdline[0]),
+                    L"py.exe -3 \"%s\" %u", script, (unsigned)ext_port);
+            if (!SpawnCommandLine(cmdline, dir)) {
+                AddLog(L"[%s] 通知脚本执行失败（python.exe / py.exe 均不可用）: %s",
+                       m->name, script);
+                return;
+            }
+        }
+    }
+    AddLog(L"[%s] 外部端口更新为 %u，已执行通知脚本 %s",
+           m->name, (unsigned)ext_port, script);
+}
+
+/* 通知脚本收到的必须是“从公网真正能连到的端口”：
+   - UPnP 外部 IP 本身是公网（路由器拿的是公网地址）：用 UPnP 外部端口；
+   - 否则就是 CGNAT：UPnP 外部端口只是网关内部的端口（常见就等于本地端口 3），
+     真正的公网端口在 STUN 结果里，改用 STUN 报告的公网端口。
+   1024 以下一律不通知（避免再把 3 这种内网端口发给外部系统）；
+   同一个映射线程共用一个 last_port，UPnP 与 STUN 两条触发路径不会重复通知。 */
+#define NOTIFY_PORT_MIN 1024
+
+static void NotifyPublicPort(NAT_MAPPING *m, USHORT upnpPort, BOOL upnpIsPublic,
+                             USHORT stunPort, USHORT *last_port)
+{
+    if (upnpIsPublic && upnpPort > NOTIFY_PORT_MIN)
+        NotifyExternalPort(m, upnpPort, last_port);
+    else if (stunPort > NOTIFY_PORT_MIN)
+        NotifyExternalPort(m, stunPort, last_port);
+}
+
 /* UDP 映射线程                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -3468,6 +3859,8 @@ static UDP_SESSION *CreateUdpSession(UDP_SESSION *sessions, int count,
 static DWORD WINAPI UdpMappingThread(LPVOID param)
 {
     NAT_MAPPING *m = (NAT_MAPPING *)param;
+    USHORT notifiedExtPort = 0;
+    USHORT lastStunPort = 0;     /* STUN 报告的公网端口（CGNAT 下才是真端口） */
     SOCKADDR_IN stunAddr;
     SOCKADDR_IN backendAddr;
     SOCKET us = INVALID_SOCKET;
@@ -3573,6 +3966,8 @@ static DWORD WINAPI UdpMappingThread(LPVOID param)
                        m->name);
             }
             SetStatus(m, UpnpStatusText(upnpMapped));
+            NotifyPublicPort(m, upnpExtPort, upnpPublicAddr, lastStunPort,
+                             &notifiedExtPort);
             upnpNextAct = NowMs64() + UPNP_RENEW_MS;
         } else {
             AddLog(L"[%s] UPnP 不可用（%s），改用 STUN 获取公网映射", m->name, uerr);
@@ -3668,12 +4063,18 @@ static DWORD WINAPI UdpMappingThread(LPVOID param)
                     perr[0] = L'\0';
                     if (ParseStunResponse(buf, n, haveTid ? lastTid : NULL,
                                           &sr, perr, sizeof(perr) / sizeof(perr[0]))) {
+                        lastStunPort = sr.port;
                         if (upnpMapped && upnpPublicAddr) {
                             /* UPnP 外部地址是公网时优先显示，STUN 只用来保活 */
                             NoteStunOk(m);
                         } else {
                             UpdatePublicAddress(m, &sr, publicAddr,
                                                 sizeof(publicAddr) / sizeof(publicAddr[0]));
+                            /* CGNAT：UPnP 外部端口不是公网端口，真正的公网端口在
+                               STUN 结果里；同端口由 last_port 去重。 */
+                            NotifyPublicPort(m, upnpMapped ? upnpExtPort : 0,
+                                             upnpPublicAddr, lastStunPort,
+                                             &notifiedExtPort);
                         }
                         haveMapping = TRUE;
                         SetStatus(m, UpnpStatusText(upnpMapped));
@@ -3690,7 +4091,7 @@ static DWORD WINAPI UdpMappingThread(LPVOID param)
                     BOOL created = FALSE;
                     if (session == NULL) {
                         /* 只在新建会话时查一次；命中就整包丢弃，不回任何东西 */
-                        if (BlacklistMatchAddress(&from.sin_addr)) {
+                        if (BlacklistMatchAddress(&from.sin_addr, m->id)) {
                             blackDropped++;
                             if (lastBlackLog == 0 || now - lastBlackLog >= 30000) {
                                 WCHAR peerText[64];
@@ -3854,6 +4255,8 @@ static DWORD WINAPI UdpMappingThread(LPVOID param)
                            m->name, upnpPublicAddr ? L"公网" : L"网关（非公网）",
                            text, (unsigned)actualPort);
                     SetStatus(m, UpnpStatusText(upnpMapped));
+                    NotifyPublicPort(m, upnpExtPort, upnpPublicAddr, lastStunPort,
+                                     &notifiedExtPort);
                 }
                 upnpNextAct = now + UPNP_RENEW_MS;
             } else if (upnpMapped) {
@@ -4472,6 +4875,8 @@ static void AbortAllTcpConnections(NAT_MAPPING *m)
 static DWORD WINAPI TcpMappingThread(LPVOID param)
 {
     NAT_MAPPING *m = (NAT_MAPPING *)param;
+    USHORT notifiedExtPort = 0;
+    USHORT lastStunPort = 0;     /* STUN 报告的公网端口（CGNAT 下才是真端口） */
     SOCKADDR_IN stunAddr;
     SOCKADDR_IN backendAddr;
     SOCKET listener = INVALID_SOCKET;
@@ -4627,6 +5032,8 @@ static DWORD WINAPI TcpMappingThread(LPVOID param)
                        L"本程序是绿色单文件，入站规则必须指向实际运行的 exe 路径",
                        m->name);
             }
+            NotifyPublicPort(m, upnpExtPort, upnpPublicAddr, lastStunPort,
+                             &notifiedExtPort);
             upnpNextAct = NowMs64() + UPNP_RENEW_MS;
         } else {
             AddLog(L"[%s] UPnP 不可用（%s），改用 STUN 获取公网映射",
@@ -4652,6 +5059,7 @@ static DWORD WINAPI TcpMappingThread(LPVOID param)
 
         if (TcpStunQueryShared(port, &stunAddr, &sr, e, sizeof(e) / sizeof(e[0]))) {
             haveMapping = TRUE;
+            lastStunPort = sr.port;
             if (upnpMapped && upnpPublicAddr) {
                 WCHAR stunText[64];
 
@@ -4663,6 +5071,9 @@ static DWORD WINAPI TcpMappingThread(LPVOID param)
             } else {
                 UpdatePublicAddress(m, &sr, publicAddr,
                                     sizeof(publicAddr) / sizeof(publicAddr[0]));
+                NotifyPublicPort(m, upnpMapped ? upnpExtPort : 0,
+                                 upnpPublicAddr, lastStunPort,
+                                 &notifiedExtPort);
             }
         } else {
             AddLog(L"[%s] STUN 首次查询失败: %s（监听已在工作，稍后重试）",
@@ -4740,14 +5151,20 @@ static DWORD WINAPI TcpMappingThread(LPVOID param)
 
             if (ok) {
                 haveMapping = TRUE;
+                lastStunPort = sr.port;
                 EnterCriticalSection(&g_cs);
                 m->last_keepalive = now;
                 LeaveCriticalSection(&g_cs);
                 if (upnpMapped && upnpPublicAddr)
                     NoteStunOk(m);
-                else
+                else {
                     UpdatePublicAddress(m, &sr, publicAddr,
                                         sizeof(publicAddr) / sizeof(publicAddr[0]));
+                    /* CGNAT：真公网端口在 STUN 结果里，端口变了才通知 */
+                    NotifyPublicPort(m, upnpMapped ? upnpExtPort : 0,
+                                     upnpPublicAddr, lastStunPort,
+                                     &notifiedExtPort);
+                }
                 SetStatus(m, UpnpStatusText(upnpMapped));
                 nextPunchAt = now + TCP_KEEPALIVE_MS;
             } else {
@@ -4830,7 +5247,7 @@ static DWORD WINAPI TcpMappingThread(LPVOID param)
 
                 /* 黑名单只在这里查一次：命中立刻用 RST 断开，不建立中继线程。
                    已建立的连接不受影响——规则刚建立的那一刻例外，那时 RST 一次。 */
-                if (BlacklistMatchAddress(&peer.sin_addr)) {
+                if (BlacklistMatchAddress(&peer.sin_addr, m->id)) {
                     blackRejected++;
                     if (lastBlackLog == 0 || now - lastBlackLog >= 5000) {
                         WCHAR peerText[64];
@@ -4846,7 +5263,7 @@ static DWORD WINAPI TcpMappingThread(LPVOID param)
                 }
 
                 /* BT 反吸血：这个 IP 已经连着，当场拒绝并封禁 */
-                if (BtGuardReject(&peer)) {
+                if (BtGuardReject(m, &peer)) {
                     WCHAR peerText[64];
 
                     FormatSockAddrW(&peer, peerText,
@@ -4952,6 +5369,8 @@ static DWORD WINAPI TcpMappingThread(LPVOID param)
                            m->name, upnpPublicAddr ? L"公网" : L"网关（非公网）",
                            publicAddr, (unsigned)port);
                     SetStatus(m, UpnpStatusText(upnpMapped));
+                    NotifyPublicPort(m, upnpExtPort, upnpPublicAddr, lastStunPort,
+                                     &notifiedExtPort);
                 }
                 upnpNextAct = now + UPNP_RENEW_MS;
             } else if (upnpMapped) {
@@ -5145,17 +5564,19 @@ static void AppendLogText(const WCHAR *text)
     SendMessageW(g_hwndLog, EM_SCROLLCARET, 0, 0);
 }
 
-static void SetListSubItem(int item, int subItem, const WCHAR *text)
+/* 只有文字真的变了才写：ListView 每次 SetItemText 都会触发重绘/通知，
+   映射列表每秒刷新一次，文字没变就不该碰控件。 */
+static void SetListItemText(HWND list, int item, int subItem, const WCHAR *text)
 {
     WCHAR old[512];
 
-    if (g_hwndList == NULL)
+    if (list == NULL || text == NULL)
         return;
     old[0] = L'\0';
-    ListView_GetItemText(g_hwndList, item, subItem, old,
+    ListView_GetItemText(list, item, subItem, old,
                          (int)(sizeof(old) / sizeof(old[0])));
     if (wcscmp(old, text) != 0)
-        ListView_SetItemText(g_hwndList, item, subItem, (LPWSTR)text);
+        ListView_SetItemText(list, item, subItem, (LPWSTR)text);
 }
 
 static int FindListIndexByMapping(NAT_MAPPING *m)
@@ -5191,13 +5612,13 @@ static int InsertMappingListItem(NAT_MAPPING *m)
     item.lParam = (LPARAM)m;
     idx = ListView_InsertItem(g_hwndList, &item);
     if (idx >= 0) {
-        SetListSubItem(idx, 1, m->proto == PROTO_TCP ? L"TCP" : L"UDP");
-        SetListSubItem(idx, 2, m->local_port == 0 ? L"随机中" : L"");
-        SetListSubItem(idx, 3, m->backend_host);
-        SetListSubItem(idx, 4, L"—");
-        SetListSubItem(idx, 5, L"启动中…");
-        SetListSubItem(idx, 6, L"—");
-        SetListSubItem(idx, 7, L"入 0KB / 出 0KB");
+        SetListItemText(g_hwndList, idx, 1, m->proto == PROTO_TCP ? L"TCP" : L"UDP");
+        SetListItemText(g_hwndList, idx, 2, m->local_port == 0 ? L"随机中" : L"");
+        SetListItemText(g_hwndList, idx, 3, m->backend_host);
+        SetListItemText(g_hwndList, idx, 4, L"—");
+        SetListItemText(g_hwndList, idx, 5, L"启动中…");
+        SetListItemText(g_hwndList, idx, 6, L"—");
+        SetListItemText(g_hwndList, idx, 7, L"入 0KB / 出 0KB");
     }
     return idx;
 }
@@ -5246,6 +5667,9 @@ static BOOL SnapshotMapping(NAT_MAPPING *m, MAP_ROW *row)
     return TRUE;
 }
 
+static NAT_MAPPING *GetSelectedMapping(void);
+static void UpdateBtToggleText(void);
+
 static void RefreshList(void)
 {
     int count;
@@ -5275,20 +5699,23 @@ static void RefreshList(void)
             ++i;
             continue;
         }
-        SetListSubItem(i, 0, row.name);
-        SetListSubItem(i, 1, row.proto);
-        SetListSubItem(i, 2, row.local);
-        SetListSubItem(i, 3, row.service);
-        SetListSubItem(i, 4, row.public_addr[0] ? row.public_addr : L"—");
-        SetListSubItem(i, 5, row.status[0] ? row.status : L"—");
-        SetListSubItem(i, 6, row.keep);
-        SetListSubItem(i, 7, row.traffic);
+        SetListItemText(g_hwndList, i, 0, row.name);
+        SetListItemText(g_hwndList, i, 1, row.proto);
+        SetListItemText(g_hwndList, i, 2, row.local);
+        SetListItemText(g_hwndList, i, 3, row.service);
+        SetListItemText(g_hwndList, i, 4, row.public_addr[0] ? row.public_addr : L"—");
+        SetListItemText(g_hwndList, i, 5, row.status[0] ? row.status : L"—");
+        SetListItemText(g_hwndList, i, 6, row.keep);
+        SetListItemText(g_hwndList, i, 7, row.traffic);
         ++i;
     }
+    /* 三份源码都没有 WM_NOTIFY，按钮文字改成每秒跟随当前选中行刷新 */
+    UpdateBtToggleText();
 }
 
 static void UpdateStatusBar(void)
 {
+    static WCHAR last[256];     /* 上一次真正写进状态栏的文字 */
     int total = 0;
     int running = 0;
     WCHAR buf[256];
@@ -5308,6 +5735,9 @@ static void UpdateStatusBar(void)
             (g_hwndUpnp != NULL &&
              SendMessageW(g_hwndUpnp, BM_GETCHECK, 0, 0) == BST_CHECKED)
                 ? L"开" : L"关");
+    if (wcscmp(last, buf) == 0)
+        return;                 /* 每秒都调；没变化就不碰控件 */
+    CopyW(last, sizeof(last) / sizeof(last[0]), buf);
     SetWindowTextW(g_hwndStatus, buf);
 }
 
@@ -5352,6 +5782,44 @@ static void ApplyFonts(HWND parent)
         EnumChildWindows(parent, ApplyFontProc, (LPARAM)g_hFont);
 }
 
+/* 用当前 UI 字体重一段文字的像素宽度。按钮宽度按文字算，避免再次出现
+   “BT 反吸血(选中)：开”被 100px 按钮裁掉的问题。 */
+static int CalcTextWidthPx(HWND hwnd, const WCHAR *text)
+{
+    HDC dc;
+    HFONT old = NULL;
+    RECT rc;
+    int w = 0;
+
+    if (hwnd == NULL || text == NULL)
+        return 0;
+    dc = GetDC(hwnd);
+    if (dc == NULL)
+        return 0;
+    if (g_hFont != NULL)
+        old = (HFONT)SelectObject(dc, g_hFont);
+    rc.left = 0;
+    rc.top = 0;
+    rc.right = 0;
+    rc.bottom = 0;
+    DrawTextW(dc, text, -1, &rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    w = rc.right - rc.left;
+    if (g_hFont != NULL)
+        SelectObject(dc, old);
+    ReleaseDC(hwnd, dc);
+    return w;
+}
+
+/* 按钮最小宽度 = 文字宽 + 左右内边距；下限 100px 保持和原来一致 */
+static int ButtonWidthForText(HWND hwnd, const WCHAR *text)
+{
+    int w = CalcTextWidthPx(hwnd, text) + 24;
+
+    if (w < 100)
+        w = 100;
+    return w;
+}
+
 /* PROXY protocol 只对 TCP 有意义；没勾选"传递源地址"时 v1 也不可选 */
 static void UpdateProxyEnable(void)
 {
@@ -5370,7 +5838,8 @@ static void UpdateProxyEnable(void)
         EnableWindow(g_hwndProxyV1, on);
 }
 
-static void CreateControls(HWND hwnd)
+/* 顶部：提示条 / STUN 服务器 / UPnP / 外部端口检查 */
+static void CreateTopControls(HWND hwnd)
 {
     g_hwndHint = MakeControl(L"STATIC",
         L"适合映射行为和过滤行为均为 EndpointIndependent 的无公网 IP 用户；已默认启用 UPnP 自动端口映射。\r\n"
@@ -5391,6 +5860,33 @@ static void CreateControls(HWND hwnd)
         WS_TABSTOP | BS_AUTOCHECKBOX, 0, IDC_UPNP, hwnd);
     SendMessageW(g_hwndUpnp, BM_SETCHECK, BST_CHECKED, 0);
 
+    /* 外部端口检查：输入一个本地端口，向 STUN 查它的外部端口，只显示结果，
+       不创建映射。 */
+    g_hwndPortCheckLabel = MakeControl(L"STATIC", L"外部端口检查:", SS_LEFT, 0,
+                                       IDC_PORTCHECK_LABEL, hwnd);
+    g_hwndPortCheckPort = MakeControl(L"EDIT", L"",
+        WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
+        IDC_PORTCHECK_PORT, hwnd);
+    SendMessageW(g_hwndPortCheckPort, EM_SETLIMITTEXT, 5, 0);
+    SendMessageW(g_hwndPortCheckPort, EM_SETCUEBANNER, TRUE,
+                 (LPARAM)L"本地端口");
+    /* 选 UDP 还是 TCP：同一个本地端口号在两种协议下是两条独立的 NAT 映射，
+       查到的是哪个协议的外部端口必须由用户指定。 */
+    g_hwndPortCheckProto = MakeControl(L"COMBOBOX", NULL,
+        WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
+        IDC_PORTCHECK_PROTO, hwnd);
+    SendMessageW(g_hwndPortCheckProto, CB_ADDSTRING, 0, (LPARAM)L"UDP");
+    SendMessageW(g_hwndPortCheckProto, CB_ADDSTRING, 0, (LPARAM)L"TCP");
+    SendMessageW(g_hwndPortCheckProto, CB_SETCURSEL, 0, 0);
+    g_hwndPortCheckBtn = MakeControl(L"BUTTON", L"检查", WS_TABSTOP, 0,
+                                     IDC_PORTCHECK_BTN, hwnd);
+    g_hwndPortCheckResult = MakeControl(L"STATIC", PORTCHECK_IDLE_TEXT,
+                                        SS_LEFT, 0, IDC_PORTCHECK_RESULT, hwnd);
+}
+
+/* 新建映射表单：协议/本地端口/服务/名称/通知脚本/BT/代理/添加 */
+static void CreateFormControls(HWND hwnd)
+{
     g_hwndGroup = MakeControl(L"BUTTON", L"新建映射（自动启动并保持）",
                               BS_GROUPBOX, 0, IDC_GROUP, hwnd);
 
@@ -5430,6 +5926,20 @@ static void CreateControls(HWND hwnd)
     SendMessageW(g_hwndName, EM_SETLIMITTEXT, 48, 0);
     SendMessageW(g_hwndName, EM_SETCUEBANNER, TRUE, (LPARAM)L"可选");
 
+    /* 通知脚本：留空 = 按端口自动查找（README §7）；填了只对“这条新映射”生效，
+       “应用到选中”可以把同一个脚本盖到已存在的映射上。 */
+    g_hwndNotifyLabel = MakeControl(L"STATIC", L"通知脚本:", SS_LEFT, 0,
+                                    IDC_NOTIFY_LABEL, hwnd);
+    g_hwndNotify = MakeControl(L"EDIT", L"",
+        WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, IDC_NOTIFY, hwnd);
+    SendMessageW(g_hwndNotify, EM_SETLIMITTEXT, MAX_PATH - 1, 0);
+    SendMessageW(g_hwndNotify, EM_SETCUEBANNER, TRUE,
+                 (LPARAM)L"留空=按端口自动查找");
+    g_hwndNotifyApply = MakeControl(L"BUTTON", L"应用到选中", WS_TABSTOP, 0,
+                                    IDC_NOTIFYAPPLY, hwnd);
+    g_hwndBtGuard = MakeControl(L"BUTTON", L"启用 BT 反吸血",
+        WS_TABSTOP | BS_AUTOCHECKBOX, 0, IDC_BTGUARD, hwnd);
+
     g_hwndProxy = MakeControl(L"BUTTON", L"传递源地址（PROXY protocol）",
         WS_TABSTOP | BS_AUTOCHECKBOX, 0, IDC_PROXY, hwnd);
     g_hwndProxyV1 = MakeControl(L"BUTTON", L"用 v1 文本格式",
@@ -5444,7 +5954,11 @@ static void CreateControls(HWND hwnd)
     g_hwndAddHint = MakeControl(L"STATIC",
         L"添加后自动启动；UDP 随机端口范围 1024-65535。",
         SS_LEFT, 0, IDC_ADD_HINT, hwnd);
+}
 
+/* 列表、操作按钮、日志、状态栏 */
+static void CreateMainControls(HWND hwnd)
+{
     g_hwndList = MakeControl(WC_LISTVIEWW, NULL,
         WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER,
         0, IDC_LIST, hwnd);
@@ -5458,7 +5972,7 @@ static void CreateControls(HWND hwnd)
     g_hwndConnTable = MakeControl(L"BUTTON", L"连接表", WS_TABSTOP, 0, IDC_CONNTABLE, hwnd);
     g_hwndBlackBtn = MakeControl(L"BUTTON", L"黑名单", WS_TABSTOP, 0, IDC_BLACKLIST, hwnd);
     g_hwndClearLog = MakeControl(L"BUTTON", L"清空日志", WS_TABSTOP, 0, IDC_CLEARLOG, hwnd);
-    g_hwndBtToggle = MakeControl(L"BUTTON", L"BT 反吸血：关", WS_TABSTOP, 0,
+    g_hwndBtToggle = MakeControl(L"BUTTON", BT_TOGGLE_OFF_TEXT, WS_TABSTOP, 0,
                                  IDC_BTTOGGLE, hwnd);
 
     g_hwndLogLabel = MakeControl(L"STATIC", L"运行日志:", SS_LEFT, 0, IDC_LOGLABEL, hwnd);
@@ -5468,6 +5982,13 @@ static void CreateControls(HWND hwnd)
     /* 显式放宽控件上限，保证整段日志都能写进去 */
     SendMessageW(g_hwndLog, EM_SETLIMITTEXT, (WPARAM)(LOG_MAX_CHARS + 8192), 0);
     g_hwndStatus = MakeControl(L"STATIC", L"", SS_LEFT, 0, IDC_STATUS, hwnd);
+}
+
+static void CreateControls(HWND hwnd)
+{
+    CreateTopControls(hwnd);
+    CreateFormControls(hwnd);
+    CreateMainControls(hwnd);
     ApplyFonts(hwnd);
     UpdateProxyEnable();
 }
@@ -5509,35 +6030,35 @@ static int CalcHintBoxHeight(HWND hwnd, int width)
     return h + 4;
 }
 
+
+/* 外部端口检查那一行：标签 + 端口编辑框 + 检查按钮 + 结果。
+   y 是这一行的顶部。 */
+static void LayoutPortCheckRow(int W, int margin, int y, int off)
+{
+    /* 标签 + 端口 + 协议(UDP/TCP) + 检查 + 结果；480 宽下结果仍有 100px */
+    int resultW = W - margin - (margin + 348);
+
+    if (resultW < 90)
+        resultW = 90;
+    MoveWindow(g_hwndPortCheckLabel, margin, y + 4 - off, 92, 20, TRUE);
+    MoveWindow(g_hwndPortCheckPort, margin + 96, y - off, 72, 24, TRUE);
+    MoveWindow(g_hwndPortCheckProto, margin + 174, y - off, 76, 200, TRUE);
+    MoveWindow(g_hwndPortCheckBtn, margin + 256, y - off, 84, 24, TRUE);
+    MoveWindow(g_hwndPortCheckResult, margin + 348, y + 4 - off,
+               resultW, 20, TRUE);
+}
+
 /* 窗口内容高度超过可视高度时整体垂直滚动：g_scrollY 是当前偏移，
    g_scrollShown 记录滚动条是否可见（不读窗口样式，省一次 API 调用）。 */
 static int g_scrollY = 0;
 static BOOL g_scrollShown = FALSE;
 
-/* 单次布局：按 off 偏移摆一遍所有控件，返回内容总高度（不含状态栏）。
-   调用方负责决定要不要滚动条、偏移是否合法。 */
-static int LayoutPass(HWND hwnd, int W, int H, int off)
+/* 顶部：多行提示 + STUN 服务器 + UPnP + 外部端口检查。返回下一段的 y。 */
+static int LayoutHeader(HWND hwnd, int W, int margin, int off, int compact)
 {
-    int margin = 16;
     int y;
-    int hintH;
-    int compact;
-    int groupH;
-    int listTop;
-    int listH;
-    int logH;
-    int availH;
-    /* 流量列固定 210px（"入 1023.99 MB / 出 1023.99 MB" 也放得下），
-       剩余宽度全部给"状态"列 */
-    int baseWidths[8] = { 92, 52, 70, 124, 160, 150, 72, 210 };
-    int extra;
-    int i;
+    int hintH = CalcHintBoxHeight(hwnd, W - 2 * margin);
 
-    /* 宽度不够时把"协议/端口"和"服务地址"拆成两行，否则右侧控件会被
-       窗口边缘裁掉（640x480 上原本就是这样，文字糊在边框外面）。 */
-    compact = ((W - 2 * margin) < 860) ? 1 : 0;
-
-    hintH = CalcHintBoxHeight(hwnd, W - 2 * margin);
     MoveWindow(g_hwndHint, margin, 8 - off, W - 2 * margin, hintH, TRUE);
     y = 8 + hintH + 8;
 
@@ -5549,8 +6070,11 @@ static int LayoutPass(HWND hwnd, int W, int H, int off)
         MoveWindow(g_hwndKeepInfo, W - margin - 300, y + 4 - off, 300, 20, TRUE);
         ShowWindow(g_hwndStunFormat, SW_SHOW);
         ShowWindow(g_hwndKeepInfo, SW_SHOW);
-        y += 32;
-    } else {
+        LayoutPortCheckRow(W, margin, y + 32, off);
+        return y + 64;
+    }
+
+    {   /* 原有窄窗 STUN 分支，逐字保留 */
         int editW = W - 2 * margin - 96 - 8;
 
         if (editW > 210)
@@ -5574,11 +6098,19 @@ static int LayoutPass(HWND hwnd, int W, int H, int off)
         } else {
             ShowWindow(g_hwndKeepInfo, SW_HIDE);
         }
-        y += 64;
+        LayoutPortCheckRow(W, margin, y + 64, off);
+        return y + 96;
     }
+}
+
+/* 新建映射表单（分组框）。返回按钮条顶部的 y。 */
+static int LayoutMappingGroup(HWND hwnd, int W, int margin, int y, int off,
+                              int compact)
+{
+    int groupH;
 
     if (!compact) {
-        groupH = 130;
+        groupH = 168;
         MoveWindow(g_hwndGroup, margin, y - off, W - 2 * margin, groupH, TRUE);
         MoveWindow(g_hwndProtoLabel, margin + 16, y + 24 - off, 38, 20, TRUE);
         MoveWindow(g_hwndProto, margin + 56, y + 20 - off, 84, 200, TRUE);
@@ -5593,34 +6125,31 @@ static int LayoutPass(HWND hwnd, int W, int H, int off)
         MoveWindow(g_hwndName, margin + 56, y + 58 - off, 180, 24, TRUE);
         MoveWindow(g_hwndAdd, margin + 250, y + 56 - off, 120, 28, TRUE);
         MoveWindow(g_hwndAddHint, margin + 382, y + 62 - off, 430, 20, TRUE);
-        MoveWindow(g_hwndProxy, margin + 16, y + 96 - off, 240, 22, TRUE);
-        MoveWindow(g_hwndProxyV1, margin + 266, y + 96 - off, 170, 22, TRUE);
-        MoveWindow(g_hwndProxyHint, margin + 446, y + 98 - off,
+        MoveWindow(g_hwndNotifyLabel, margin + 16, y + 100 - off, 66, 20, TRUE);
+        MoveWindow(g_hwndNotify, margin + 86, y + 96 - off, 250, 24, TRUE);
+        MoveWindow(g_hwndNotifyApply, margin + 344, y + 94 - off, 100, 28, TRUE);
+        MoveWindow(g_hwndBtGuard, margin + 456, y + 98 - off, 220, 22, TRUE);
+        MoveWindow(g_hwndProxy, margin + 16, y + 130 - off, 240, 22, TRUE);
+        MoveWindow(g_hwndProxyV1, margin + 266, y + 130 - off, 170, 22, TRUE);
+        MoveWindow(g_hwndProxyHint, margin + 446, y + 132 - off,
                    W - 2 * margin - 446, 20, TRUE);
         ShowWindow(g_hwndLocalHint, SW_SHOW);
         ShowWindow(g_hwndAddHint, SW_SHOW);
         ShowWindow(g_hwndProxyHint, SW_SHOW);
 
-        MoveWindow(g_hwndStart, margin, y + 142 - off, 100, 28, TRUE);
-        MoveWindow(g_hwndStop, margin + 108, y + 142 - off, 100, 28, TRUE);
-        MoveWindow(g_hwndDelete, margin + 216, y + 142 - off, 100, 28, TRUE);
-        MoveWindow(g_hwndStopAll, margin + 324, y + 142 - off, 100, 28, TRUE);
-        MoveWindow(g_hwndConnTable, margin + 432, y + 142 - off, 100, 28, TRUE);
-        MoveWindow(g_hwndBlackBtn, margin + 540, y + 142 - off, 100, 28, TRUE);
-        MoveWindow(g_hwndClearLog, margin + 648, y + 142 - off, 100, 28, TRUE);
-        MoveWindow(g_hwndBtToggle, margin + 756, y + 142 - off, 100, 28, TRUE);
-        y += groupH + 12 + 34;
-    } else {
+        return y + groupH + 12;         /* 原来 y += groupH + 12 + 34 */
+    }
+
+    {
         int x = margin + 16;
-        int bw;
+        int twoRow = ((W - 2 * margin) < 470) ? 1 : 0;
+        int notifyY;
+        int notifyEditW;
 
-        /* 480 宽时"传递源地址 + v1"两个复选框一行放不下，改成分两行 */
-        {
-            int twoRow = ((W - 2 * margin) < 470) ? 1 : 0;
-
-            groupH = twoRow ? 200 : 170;
-            MoveWindow(g_hwndGroup, margin, y - off, W - 2 * margin, groupH, TRUE);
-        }
+        /* 多一行“通知脚本 + BT 反吸血”，组框高度各加 38：
+           宽排（>=470）170 -> 208，代理 v1 拆行（<470）200 -> 238。 */
+        groupH = twoRow ? 238 : 208;
+        MoveWindow(g_hwndGroup, margin, y - off, W - 2 * margin, groupH, TRUE);
         (void)0;
         MoveWindow(g_hwndProtoLabel, x, y + 24 - off, 38, 20, TRUE);
         MoveWindow(g_hwndProto, x + 40, y + 20 - off, 84, 200, TRUE);
@@ -5641,14 +6170,57 @@ static int LayoutPass(HWND hwnd, int W, int H, int off)
         MoveWindow(g_hwndAdd, x + 230, y + 96 - off, 120, 28, TRUE);
         ShowWindow(g_hwndAddHint, SW_HIDE);
         MoveWindow(g_hwndProxy, x, y + 138 - off, 240, 22, TRUE);
-        MoveWindow(g_hwndProxyV1, x + ((W - 2 * margin) < 470 ? 0 : 246),
-                   y + ((W - 2 * margin) < 470 ? 168 : 138) - off, 170, 22, TRUE);
+        MoveWindow(g_hwndProxyV1, x + (twoRow ? 0 : 246),
+                   y + (twoRow ? 168 : 138) - off, 170, 22, TRUE);
         ShowWindow(g_hwndProxyHint, SW_HIDE);
 
-        y += groupH + 10;
-        bw = (W - 2 * margin - 24) / 4;
+        /* 通知脚本 + BT 反吸血挤在同一行：480 宽下 66+4+编辑框+4+90+4+118
+           正好放满，编辑框按剩余宽度算，不会压到右边的复选框。 */
+        notifyY = twoRow ? 204 : 172;
+        notifyEditW = (W - 2 * margin) - 16 - 66 - 4 - 90 - 4 - 118 - 4;
+        if (notifyEditW < 90)
+            notifyEditW = 90;
+        if (notifyEditW > 320)
+            notifyEditW = 320;
+        MoveWindow(g_hwndNotifyLabel, x, y + notifyY + 4 - off, 66, 20, TRUE);
+        MoveWindow(g_hwndNotify, x + 70, y + notifyY - off, notifyEditW, 24, TRUE);
+        MoveWindow(g_hwndNotifyApply, x + 70 + notifyEditW + 4,
+                   y + notifyY - 2 - off, 90, 28, TRUE);
+        MoveWindow(g_hwndBtGuard, x + 70 + notifyEditW + 4 + 90 + 4,
+                   y + notifyY + 2 - off, 118, 22, TRUE);
+        return y + groupH + 10;         /* 原来 y += groupH + 10 */
+    }
+}
+
+/* 列表上方的一排操作按钮。btW 是 BT 反吸血按钮宽度（按文字算）。 */
+static int LayoutActionBar(HWND hwnd, int W, int margin, int y, int off,
+                           int compact, int btW)
+{
+    if (!compact) {
+        /* 极端窄的“宽布局”兜底：BT 按钮不能顶出窗口右边缘 */
+        if (margin + 756 + btW > W - margin)
+            btW = W - margin - (margin + 756);
+        if (btW < 64)
+            btW = 64;
+        MoveWindow(g_hwndStart, margin, y - off, 100, 28, TRUE);
+        MoveWindow(g_hwndStop, margin + 108, y - off, 100, 28, TRUE);
+        MoveWindow(g_hwndDelete, margin + 216, y - off, 100, 28, TRUE);
+        MoveWindow(g_hwndStopAll, margin + 324, y - off, 100, 28, TRUE);
+        MoveWindow(g_hwndConnTable, margin + 432, y - off, 100, 28, TRUE);
+        MoveWindow(g_hwndBlackBtn, margin + 540, y - off, 100, 28, TRUE);
+        MoveWindow(g_hwndClearLog, margin + 648, y - off, 100, 28, TRUE);
+        MoveWindow(g_hwndBtToggle, margin + 756, y - off, btW, 28, TRUE);
+        return y + 34;                  /* 原来 y += ... + 34 */
+    }
+
+    {
+        int bw = (W - 2 * margin - 24) / 4;
+
         if (bw < 60)
             bw = 60;
+        /* BT 文字必须放得下：整体加宽这一排（放不下就维持原宽） */
+        if (btW > bw && 4 * btW + 24 <= W - 2 * margin)
+            bw = btW;
         MoveWindow(g_hwndStart, margin, y - off, bw, 28, TRUE);
         MoveWindow(g_hwndStop, margin + bw + 8, y - off, bw, 28, TRUE);
         MoveWindow(g_hwndDelete, margin + 2 * (bw + 8), y - off, bw, 28, TRUE);
@@ -5659,14 +6231,23 @@ static int LayoutPass(HWND hwnd, int W, int H, int off)
                    bw, 28, TRUE);
         MoveWindow(g_hwndBtToggle, margin + 3 * (bw + 8), y + 34 - off,
                    bw, 28, TRUE);
-        y += 70;
+        return y + 70;                  /* 原来 y += 70 */
     }
+}
 
-    listTop = y + 4;
-    availH = H - 22 - 12 - 16 - listTop;
+/* 列表 + 日志。返回整页内容总高度（不含状态栏）。 */
+static int LayoutListArea(HWND hwnd, int W, int H, int margin, int listTop, int off)
+{
+    int baseWidths[8] = { 92, 52, 70, 124, 160, 150, 72, 210 };
+    int availH = H - 22 - 12 - 16 - listTop;
+    int listH;
+    int logH;
+    int extra;
+    int i;
+
     if (availH < 0)
         availH = 0;
-    {
+    {   /* 原有 listH/logH 分配逻辑逐字保留（minList/minLog/gap…） */
         int minList = 110;
         int minLog = 90;
         int need = minList + 30 + minLog;
@@ -5716,6 +6297,23 @@ static int LayoutPass(HWND hwnd, int W, int H, int off)
                                 baseWidths[i] + (i == 6 ? extra : 0));
 
     return listTop + listH + 8 + 20 + logH;
+}
+
+/* 单次布局：按 off 偏移摆一遍所有控件，返回内容总高度（不含状态栏）。
+   调用方负责决定要不要滚动条、偏移是否合法。 */
+static int LayoutPass(HWND hwnd, int W, int H, int off)
+{
+    int margin = 16;
+    int compact = ((W - 2 * margin) < 860) ? 1 : 0;
+    int btW = ButtonWidthForText(hwnd, BT_TOGGLE_ON_TEXT);
+    int y;
+    int listTop;
+
+    y = LayoutHeader(hwnd, W, margin, off, compact);
+    y = LayoutMappingGroup(hwnd, W, margin, y, off, compact);
+    y = LayoutActionBar(hwnd, W, margin, y, off, compact, btW);
+    listTop = y + 4;
+    return LayoutListArea(hwnd, W, H, margin, listTop, off);
 }
 
 /* 按可视区域重新布局；内容比窗口高时出现垂直滚动条，状态栏始终固定在底部。 */
@@ -5830,11 +6428,74 @@ static NAT_MAPPING *GetSelectedMapping(void)
     return FindMappingByListParam(item.lParam);
 }
 
+/* 主窗口按钮文字跟随“当前选中映射”的开关状态。RefreshList 每秒调用一次，
+   状态没变就不碰控件（否则每秒都在触发按钮重绘）。无选中时按“关”显示：
+   按钮只保留 开/关 两个状态，点击时再提示先选映射。 */
+static void UpdateBtToggleText(void)
+{
+    NAT_MAPPING *m;
+    const WCHAR *text;
+    int on = 0;
+    static const NAT_MAPPING *lastMap = NULL;
+    static int lastOn = -1;
+
+    if (g_hwndBtToggle == NULL)
+        return;
+    m = GetSelectedMapping();
+    if (m != NULL) {
+        EnterCriticalSection(&g_cs);
+        on = m->bt_guard ? 1 : 0;
+        LeaveCriticalSection(&g_cs);
+    }
+    if (m == lastMap && on == lastOn)
+        return;
+    lastMap = m;
+    lastOn = on;
+    text = (on != 0) ? BT_TOGGLE_ON_TEXT : BT_TOGGLE_OFF_TEXT;
+    SetWindowTextW(g_hwndBtToggle, text);
+}
+
 /* 参数不合法时只写日志，不弹模态框：模态框会卡住消息循环，
    自动化/批量添加时尤其致命。 */
 static void AddMappingReject(const WCHAR *reason)
 {
     AddLog(L"添加映射失败: %s", reason);
+}
+
+/* 把“通知脚本”编辑框的内容盖到当前选中的映射上。空内容 = 恢复成按端口
+   自动查找。只写内存字段，不触发通知、不重启映射。 */
+static void ApplyNotifyScriptToSelected(void)
+{
+    NAT_MAPPING *m = GetSelectedMapping();
+    WCHAR input[MAX_PATH];
+    WCHAR path[MAX_PATH];
+    BOOL has;
+
+    if (m == NULL) {
+        AddLog(L"应用通知脚本失败: 请先在列表中选择一个映射");
+        return;
+    }
+    GetWindowTextW(g_hwndNotify, input, (int)(sizeof(input) / sizeof(input[0])));
+    TrimW(input);
+    has = ResolveNotifyScriptPath(input, path, sizeof(path) / sizeof(path[0]));
+
+    EnterCriticalSection(&g_cs);
+    if (has)
+        CopyW(m->notify_script, sizeof(m->notify_script) / sizeof(m->notify_script[0]),
+              path);
+    else
+        m->notify_script[0] = L'\0';
+    LeaveCriticalSection(&g_cs);
+
+    if (!has) {
+        AddLog(L"[%s] 已清除通知脚本，改回按端口自动查找", m->name);
+    } else if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        AddLog(L"[%s] 通知脚本已设置为 %s（当前不存在，触发时回退自动查找）",
+               m->name, path);
+    } else {
+        AddLog(L"[%s] 通知脚本已设置为 %s", m->name, path);
+    }
+    RefreshList();
 }
 
 static void AddMappingFromUi(void)
@@ -5845,11 +6506,14 @@ static void AddMappingFromUi(void)
     WCHAR backHost[128];
     WCHAR backPortText[32];
     WCHAR nameText[64];
+    WCHAR notifyText[MAX_PATH];
+    WCHAR notifyPath[MAX_PATH];
     WCHAR stunHost[128];
     USHORT stunPort = 0;
     USHORT localPort = 0;
     USHORT backPort = 0;
     BOOL autoPort = FALSE;
+    BOOL hasNotify;
     int protoSel;
     NAT_MAPPING *m;
     int idx;
@@ -5859,13 +6523,15 @@ static void AddMappingFromUi(void)
     GetWindowTextW(g_hwndBackHost, backHost, (int)(sizeof(backHost) / sizeof(backHost[0])));
     GetWindowTextW(g_hwndBackPort, backPortText, (int)(sizeof(backPortText) / sizeof(backPortText[0])));
     GetWindowTextW(g_hwndName, nameText, (int)(sizeof(nameText) / sizeof(nameText[0])));
+    GetWindowTextW(g_hwndNotify, notifyText,
+                   (int)(sizeof(notifyText) / sizeof(notifyText[0])));
 
     TrimW(stunText);
     TrimW(localText);
     TrimW(backHost);
     TrimW(backPortText);
     TrimW(nameText);
-
+    TrimW(notifyText);
 
     if (!ParseStunEndpoint(stunText, stunHost,
                            sizeof(stunHost) / sizeof(stunHost[0]),
@@ -5957,6 +6623,15 @@ static void AddMappingFromUi(void)
                 L"%s 映射 %d", m->proto == PROTO_TCP ? L"TCP" : L"UDP", m->id);
     }
     m->start_time = NowMs64();
+    /* BT 反吸血只对 TCP 映射有意义（UDP 没有“同时多条连接”的概念） */
+    if (m->proto == PROTO_TCP && g_hwndBtGuard != NULL &&
+        SendMessageW(g_hwndBtGuard, BM_GETCHECK, 0, 0) == BST_CHECKED)
+        m->bt_guard = 1;
+    hasNotify = ResolveNotifyScriptPath(notifyText, notifyPath,
+                                        sizeof(notifyPath) / sizeof(notifyPath[0]));
+    if (hasNotify)
+        CopyW(m->notify_script,
+              sizeof(m->notify_script) / sizeof(m->notify_script[0]), notifyPath);
 
     EnterCriticalSection(&g_cs);
     m->next = g_maps;
@@ -5992,6 +6667,16 @@ static void AddMappingFromUi(void)
     AddLog(L"添加映射: %s (%s)，服务 %s:%u",
            m->name, m->proto == PROTO_TCP ? L"TCP" : L"UDP",
            m->backend_host, (unsigned)m->backend_port);
+    if (m->bt_guard)
+        AddLog(L"[%s] 已启用 BT 反吸血（每映射开关）", m->name);
+    if (hasNotify) {
+        if (GetFileAttributesW(m->notify_script) == INVALID_FILE_ATTRIBUTES)
+            AddLog(L"[%s] 通知脚本已设置为 %s（当前不存在，触发时回退自动查找）",
+                   m->name, m->notify_script);
+        else
+            AddLog(L"[%s] 通知脚本已设置为 %s", m->name, m->notify_script);
+    }
+    /* 通知脚本编辑框刻意不清空：方便连续给多条映射设同一个脚本。 */
 
     SetWindowTextW(g_hwndName, L"");
     SetWindowTextW(g_hwndLocal, L"");
@@ -6044,20 +6729,25 @@ static void StopSelectedMapping(void)
     UpdateStatusBar();
 }
 
-/* 切换全局 BT 反吸血开关：不重启任何映射，改完立刻做一次全表检查，
-   正在重复连接的 IP 当场被封禁。按钮文字跟着显示当前状态。 */
-static void ToggleBtGuard(void)
+/* 切换“选中映射”的 BT 反吸血开关：不重启任何映射，改完立刻做一次全表检查，
+   正在重复连接的 IP 当场被封禁（只作用于开了开关的映射）。 */
+static void ToggleSelectedMappingBtGuard(void)
 {
+    NAT_MAPPING *m = GetSelectedMapping();
     int on;
 
+    if (m == NULL) {
+        AddLog(L"BT 反吸血: 请先在列表中选择一个映射，再切换该映射的开关");
+        return;
+    }
+
     EnterCriticalSection(&g_cs);
-    g_btGuard = g_btGuard ? 0 : 1;
-    on = g_btGuard;
+    m->bt_guard = m->bt_guard ? 0 : 1;
+    on = m->bt_guard;
     LeaveCriticalSection(&g_cs);
 
-    if (g_hwndBtToggle != NULL)
-        SetWindowTextW(g_hwndBtToggle, on ? L"BT 反吸血：开" : L"BT 反吸血：关");
-    AddLog(L"BT 反吸血: 已%s（立即生效）", on ? L"开启" : L"关闭");
+    AddLog(L"BT 反吸血: 映射 %s 已%s（立即生效）", m->name, on ? L"开启" : L"关闭");
+    UpdateBtToggleText();
     UpdateStatusBar();
     if (on)
         BtGuardScanOnce();
@@ -6169,18 +6859,6 @@ typedef struct _CONN_ROW {
     WCHAR traffic[64];
 } CONN_ROW;
 
-static void SetSubItemText(HWND list, int item, int subItem, const WCHAR *text)
-{
-    WCHAR old[512];
-
-    if (list == NULL || text == NULL)
-        return;
-    old[0] = L'\0';
-    ListView_GetItemText(list, item, subItem, old,
-                         (int)(sizeof(old) / sizeof(old[0])));
-    if (wcscmp(old, text) != 0)
-        ListView_SetItemText(list, item, subItem, (LPWSTR)text);
-}
 
 /* 由"已经过去了多久"反推建立时刻的钟点 */
 static void FormatClock(ULONGLONG tick, WCHAR *buf, size_t cch)
@@ -6353,11 +7031,11 @@ static void RefreshConnTable(void)
             item.iItem = i;
             item.pszText = rows[i].peer;
             ListView_InsertItem(g_hwndConnList, &item);
-            SetSubItemText(g_hwndConnList, i, 1, rows[i].proto);
-            SetSubItemText(g_hwndConnList, i, 2, rows[i].start);
-            SetSubItemText(g_hwndConnList, i, 3, rows[i].age);
-            SetSubItemText(g_hwndConnList, i, 4, rows[i].last);
-            SetSubItemText(g_hwndConnList, i, 5, rows[i].traffic);
+            SetListItemText(g_hwndConnList, i, 1, rows[i].proto);
+            SetListItemText(g_hwndConnList, i, 2, rows[i].start);
+            SetListItemText(g_hwndConnList, i, 3, rows[i].age);
+            SetListItemText(g_hwndConnList, i, 4, rows[i].last);
+            SetListItemText(g_hwndConnList, i, 5, rows[i].traffic);
         }
         if (n > 0) {
             if (top > 0 && top < n)
@@ -6369,12 +7047,12 @@ static void RefreshConnTable(void)
                   rows[i].key);
     } else {
         for (i = 0; i < n; ++i) {
-            SetSubItemText(g_hwndConnList, i, 0, rows[i].peer);
-            SetSubItemText(g_hwndConnList, i, 1, rows[i].proto);
-            SetSubItemText(g_hwndConnList, i, 2, rows[i].start);
-            SetSubItemText(g_hwndConnList, i, 3, rows[i].age);
-            SetSubItemText(g_hwndConnList, i, 4, rows[i].last);
-            SetSubItemText(g_hwndConnList, i, 5, rows[i].traffic);
+            SetListItemText(g_hwndConnList, i, 0, rows[i].peer);
+            SetListItemText(g_hwndConnList, i, 1, rows[i].proto);
+            SetListItemText(g_hwndConnList, i, 2, rows[i].start);
+            SetListItemText(g_hwndConnList, i, 3, rows[i].age);
+            SetListItemText(g_hwndConnList, i, 4, rows[i].last);
+            SetListItemText(g_hwndConnList, i, 5, rows[i].traffic);
         }
     }
 
@@ -6697,19 +7375,19 @@ static void RefreshBlackList(void)
             item.iItem = i;
             item.pszText = rows[i].text;
             ListView_InsertItem(g_hwndBlackRuleList, &item);
-            SetSubItemText(g_hwndBlackRuleList, i, 1, rows[i].range);
-            SetSubItemText(g_hwndBlackRuleList, i, 2, rows[i].hits);
-            SetSubItemText(g_hwndBlackRuleList, i, 3, rows[i].note);
+            SetListItemText(g_hwndBlackRuleList, i, 1, rows[i].range);
+            SetListItemText(g_hwndBlackRuleList, i, 2, rows[i].hits);
+            SetListItemText(g_hwndBlackRuleList, i, 3, rows[i].note);
         }
         if (top > 0 && top < n)
             ListView_EnsureVisible(g_hwndBlackRuleList, top, FALSE);
         builtVersion = version;
     } else {
         for (i = 0; i < n; ++i) {
-            SetSubItemText(g_hwndBlackRuleList, i, 0, rows[i].text);
-            SetSubItemText(g_hwndBlackRuleList, i, 1, rows[i].range);
-            SetSubItemText(g_hwndBlackRuleList, i, 2, rows[i].hits);
-            SetSubItemText(g_hwndBlackRuleList, i, 3, rows[i].note);
+            SetListItemText(g_hwndBlackRuleList, i, 0, rows[i].text);
+            SetListItemText(g_hwndBlackRuleList, i, 1, rows[i].range);
+            SetListItemText(g_hwndBlackRuleList, i, 2, rows[i].hits);
+            SetListItemText(g_hwndBlackRuleList, i, 3, rows[i].note);
         }
     }
 
@@ -6894,7 +7572,8 @@ static void BlackAddFromUi(void)
 
     SetWindowTextW(g_hwndBlackEdit, L"");
     {
-        int killed = RstConnectionsInRange(lo, hi);
+        /* 手工加的规则一律全局（map_id=0）：断掉所有映射里命中的连接 */
+        int killed = RstConnectionsInRange(lo, hi, 0);
 
         if (killed > 0) {
             WPrintf(msg, sizeof(msg) / sizeof(msg[0]),
@@ -7087,6 +7766,282 @@ static void ForceRepaintAll(HWND hwnd)
                  RDW_UPDATENOW | RDW_FRAME);
 }
 
+/* ------------------------------------------------------------------ */
+/* 外部端口检查                                                        */
+/*                                                                     */
+/* 输入一个本地端口，用这个端口向 STUN 查外部端口，只读不改任何映射。   */
+/* 线程模型：UI 线程把参数装进 PORT_CHECK_JOB 交给工作线程；工作线程    */
+/* 只做网络，结果用 PostMessage(WM_APP_PORTCHECK) 交回 UI 线程显示。    */
+/* ------------------------------------------------------------------ */
+
+typedef struct _PORT_CHECK_JOB {
+    USHORT port;
+    int proto;                      /* PROTO_UDP / PROTO_TCP */
+    WCHAR stun_host[128];
+    USHORT stun_port;
+} PORT_CHECK_JOB;
+
+typedef struct _PORT_CHECK_RESULT {
+    int ok;
+    int proto;
+    USHORT local_port;
+    USHORT ext_port;
+    WCHAR ext_ip[64];
+    WCHAR err[192];
+} PORT_CHECK_RESULT;
+
+/* 找出正在使用该本地端口的映射（UDP 优先：UDP 端口不能二次绑定，只能读映射
+   已经记录的公网端点）。名字/公网端点拷到调用方缓冲区，锁外再使用。
+   返回 -1 表示没有；否则返回 PROTO_UDP / PROTO_TCP。 */
+static BOOL FindRunningMappingByPort(int proto, USHORT port,
+                                     WCHAR *name, size_t nameCch,
+                                     WCHAR *publicAddr, size_t pubCch)
+{
+    NAT_MAPPING *m;
+    BOOL found = FALSE;
+
+    if (name != NULL && nameCch > 0)
+        name[0] = L'\0';
+    if (publicAddr != NULL && pubCch > 0)
+        publicAddr[0] = L'\0';
+
+    EnterCriticalSection(&g_cs);
+    for (m = g_maps; m != NULL; m = m->next) {
+        if (m->local_port != port || (int)m->proto != proto)
+            continue;
+        if (InterlockedCompareExchange(&m->running, 0, 0) == 0)
+            continue;
+        found = TRUE;
+        if (name != NULL && nameCch > 0)
+            CopyW(name, nameCch, m->name);
+        if (publicAddr != NULL && pubCch > 0)
+            CopyW(publicAddr, pubCch, m->public_addr);
+        break;
+    }
+    LeaveCriticalSection(&g_cs);
+    return found;
+}
+
+/* 放下 g_portCheckBusy 并恢复按钮 */
+static void PortCheckRelease(void)
+{
+    InterlockedExchange(&g_portCheckBusy, 0);
+    if (g_hwndPortCheckBtn != NULL)
+        EnableWindow(g_hwndPortCheckBtn, TRUE);
+}
+
+/* UI 线程上的失败收尾：复位状态、结果框显示“—”、写一条日志 */
+static void PortCheckReject(const WCHAR *msg)
+{
+    PortCheckRelease();
+    if (g_hwndPortCheckResult != NULL)
+        SetWindowTextW(g_hwndPortCheckResult, PORTCHECK_IDLE_TEXT);
+    AddLog(L"外部端口检查: %s", msg);
+}
+
+/* 工作线程：查完把结果 PostMessage 给主窗口，然后自己退出 */
+static DWORD WINAPI PortCheckThread(LPVOID param)
+{
+    PORT_CHECK_JOB *job = (PORT_CHECK_JOB *)param;
+    PORT_CHECK_RESULT *res;
+    SOCKADDR_IN stun;
+    STUN_RESULT sr;
+    WCHAR err[192];
+
+    if (job == NULL)
+        return 0;
+    res = (PORT_CHECK_RESULT *)calloc(1, sizeof(*res));
+    if (res == NULL) {
+        free(job);
+        /* 连结果结构都分配不出来：给 UI 线程投一条空结果，让按钮和忙标志复位，
+           否则检查按钮会一直禁用（评审 M1）。投递也失败时直接清忙标志兜底。 */
+        if (g_hwndMain != NULL &&
+            PostMessageW(g_hwndMain, WM_APP_PORTCHECK, 0, 0))
+            return 0;
+        InterlockedExchange(&g_portCheckBusy, 0);
+        return 0;
+    }
+    res->local_port = job->port;
+    res->proto = job->proto;
+    ZeroMemory(&stun, sizeof(stun));
+    ZeroMemory(&sr, sizeof(sr));
+    err[0] = L'\0';
+
+    if (!ResolveIPv4(job->stun_host, job->stun_port, &stun, err,
+                     sizeof(err) / sizeof(err[0]))) {
+        CopyW(res->err, sizeof(res->err) / sizeof(res->err[0]), err);
+    } else if (job->proto == PROTO_TCP) {
+        res->ok = TcpStunQueryShared(job->port, &stun, &sr, err,
+                                     sizeof(err) / sizeof(err[0]));
+        if (!res->ok)
+            CopyW(res->err, sizeof(res->err) / sizeof(res->err[0]), err);
+    } else {
+        res->ok = StunProbeUdpPort(job->port, &stun, &sr, err,
+                                   sizeof(err) / sizeof(err[0]));
+        if (!res->ok)
+            CopyW(res->err, sizeof(res->err) / sizeof(res->err[0]), err);
+    }
+    if (res->ok) {
+        res->ext_port = sr.port;
+        FormatIpv4W(sr.ip, res->ext_ip,
+                    sizeof(res->ext_ip) / sizeof(res->ext_ip[0]));
+    }
+    free(job);
+
+    /* 主窗口已经关了（或投递失败）就自己回收，不能把内存留在那里 */
+    if (InterlockedCompareExchange(&g_appStopping, 0, 0) != 0 ||
+        g_hwndMain == NULL ||
+        !PostMessageW(g_hwndMain, WM_APP_PORTCHECK, 0, (LPARAM)res)) {
+        free(res);
+        /* 窗口可能还在（只是投递失败）：清忙标志，避免检查功能永久卡住 */
+        InterlockedExchange(&g_portCheckBusy, 0);
+    }
+    return 0;
+}
+
+/* UI 线程：收到工作线程结果 */
+static void HandlePortCheckResult(PORT_CHECK_RESULT *res)
+{
+    WCHAR text[256];
+    const WCHAR *proto;
+
+    if (res == NULL) {
+        /* 工作线程连结果结构都分配不出来：只复位 UI，不显示外部端口 */
+        PortCheckRelease();
+        if (g_hwndPortCheckResult != NULL)
+            SetWindowTextW(g_hwndPortCheckResult, PORTCHECK_IDLE_TEXT);
+        AddLog(L"外部端口检查: 内存不足，本次检查已取消");
+        return;
+    }
+    proto = (res->proto == PROTO_TCP) ? L"TCP" : L"UDP";
+    PortCheckRelease();
+    if (g_hwndPortCheckResult != NULL) {
+        if (res->ok)
+            WPrintf(text, sizeof(text) / sizeof(text[0]),
+                    L"%s 外部端口 %u", proto, (unsigned)res->ext_port);
+        else
+            CopyW(text, sizeof(text) / sizeof(text[0]), PORTCHECK_FAIL_TEXT);
+        SetWindowTextW(g_hwndPortCheckResult, text);
+    }
+    if (res->ok)
+        AddLog(L"外部端口检查: 本地端口 %u（%s 探测）-> 公网 %s，外部端口 %u",
+               (unsigned)res->local_port, proto, res->ext_ip,
+               (unsigned)res->ext_port);
+    else
+        AddLog(L"外部端口检查: 本地端口 %u（%s 探测）失败: %s",
+               (unsigned)res->local_port, proto,
+               res->err[0] != L'\0' ? res->err : L"未知错误");
+    free(res);
+}
+
+/* UI 线程：按钮点击 */
+static void StartPortCheck(void)
+{
+    WCHAR portText[32];
+    WCHAR stunText[192];
+    WCHAR stunHost[128];
+    WCHAR ownedName[64];
+    WCHAR ownedPublic[64];
+    WCHAR err[192];
+    USHORT port = 0;
+    USHORT stunPort = 0;
+    int proto;
+    int protoSel;
+    BOOL owned;
+    PORT_CHECK_JOB *job;
+    HANDLE th;
+
+    if (InterlockedCompareExchange(&g_portCheckBusy, 1, 0) != 0) {
+        AddLog(L"外部端口检查: 上一次检查还没结束，请稍候");
+        return;
+    }
+    GetWindowTextW(g_hwndPortCheckPort, portText,
+                   (int)(sizeof(portText) / sizeof(portText[0])));
+    TrimW(portText);
+    if (!ParsePortText(portText, &port)) {
+        PortCheckReject(L"本地端口无效（应为 1-65535）");
+        return;
+    }
+    GetWindowTextW(g_hwndStun, stunText,
+                   (int)(sizeof(stunText) / sizeof(stunText[0])));
+    TrimW(stunText);
+    if (!ParseStunEndpoint(stunText, stunHost,
+                           sizeof(stunHost) / sizeof(stunHost[0]),
+                           &stunPort, err, sizeof(err) / sizeof(err[0]))) {
+        PortCheckReject(err);
+        return;
+    }
+
+    /* 查的到底是 UDP 还是 TCP 由用户在下拉框里选：同一个本地端口号在两种
+       协议下是两条完全独立的 NAT 映射，外部端口可能不同。 */
+    protoSel = (int)SendMessageW(g_hwndPortCheckProto, CB_GETCURSEL, 0, 0);
+    if (protoSel != 1)
+        protoSel = 0;
+    proto = (protoSel == 1) ? PROTO_TCP : PROTO_UDP;
+
+    /* UDP 端口无法二次绑定：如果这个端口正被本程序的 UDP 映射用着，只能
+       报告那条映射已经记录的公网端点。TCP 则用同端口临时连接实时探测。 */
+    owned = FindRunningMappingByPort(proto, port, ownedName,
+                                     sizeof(ownedName) / sizeof(ownedName[0]),
+                                     ownedPublic,
+                                     sizeof(ownedPublic) / sizeof(ownedPublic[0]));
+    if (owned && proto == PROTO_UDP) {
+        SOCKADDR_IN ep;
+        WCHAR text[128];
+        BOOL hasEnd = (ownedPublic[0] != L'\0') &&
+                      ParseIpv4PortW(ownedPublic, &ep);
+
+        if (hasEnd) {
+            WPrintf(text, sizeof(text) / sizeof(text[0]),
+                    L"UDP 外部端口 %u", (unsigned)ntohs(ep.sin_port));
+            if (g_hwndPortCheckResult != NULL)
+                SetWindowTextW(g_hwndPortCheckResult, text);
+            AddLog(L"外部端口检查: 本地端口 %u 正被 UDP 映射「%s」占用，"
+                   L"返回该映射当前记录的公网端点 %s（未重新探测）",
+                   (unsigned)port, ownedName, ownedPublic);
+        } else {
+            if (g_hwndPortCheckResult != NULL)
+                SetWindowTextW(g_hwndPortCheckResult, PORTCHECK_FAIL_TEXT);
+            AddLog(L"外部端口检查: 本地端口 %u 正被 UDP 映射「%s」占用，"
+                   L"且该映射还没取得公网端点，请稍后再查",
+                   (unsigned)port, ownedName);
+        }
+        PortCheckRelease();
+        return;
+    }
+    if (owned)
+        AddLog(L"外部端口检查: 本地端口 %u 正被 TCP 映射「%s」占用，"
+               L"用同端口临时连接探测",
+               (unsigned)port, ownedName);
+
+    job = (PORT_CHECK_JOB *)calloc(1, sizeof(*job));
+    if (job == NULL) {
+        PortCheckReject(L"内存不足");
+        return;
+    }
+    job->port = port;
+    job->proto = proto;
+    job->stun_port = stunPort;
+    CopyW(job->stun_host, sizeof(job->stun_host) / sizeof(job->stun_host[0]),
+          stunHost);
+
+    if (g_hwndPortCheckResult != NULL)
+        SetWindowTextW(g_hwndPortCheckResult, PORTCHECK_BUSY_TEXT);
+    if (g_hwndPortCheckBtn != NULL)
+        EnableWindow(g_hwndPortCheckBtn, FALSE);
+    AddLog(L"外部端口检查: 本地端口 %u（%s 探测）-> STUN %s:%u",
+           (unsigned)port, job->proto == PROTO_TCP ? L"TCP" : L"UDP",
+           stunHost, (unsigned)stunPort);
+
+    th = CreateThread(NULL, 0, PortCheckThread, job, 0, NULL);
+    if (th == NULL) {
+        free(job);
+        PortCheckReject(L"创建检查线程失败");
+        return;
+    }
+    CloseHandle(th);
+}
+
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
@@ -7099,6 +8054,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             g_hwndStun == NULL || g_hwndLocal == NULL ||
             g_hwndBackPort == NULL || g_hwndAdd == NULL ||
             g_hwndProto == NULL || g_hwndUpnp == NULL ||
+            g_hwndPortCheckPort == NULL || g_hwndPortCheckProto == NULL ||
+            g_hwndPortCheckBtn == NULL ||
             g_hwndBlackBtn == NULL) {
             MessageBoxW(hwnd, L"界面控件创建失败，程序无法继续", APP_NAME,
                         MB_OK | MB_ICONERROR);
@@ -7202,6 +8159,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         DrainLogQueue();
         return 0;
 
+    case WM_APP_PORTCHECK:
+        HandlePortCheckResult((PORT_CHECK_RESULT *)lParam);
+        return 0;
+
     case WM_CTLCOLORSTATIC:
         {
             HDC dc = (HDC)wParam;
@@ -7265,7 +8226,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         case IDC_BTTOGGLE:
             if (HIWORD(wParam) == BN_CLICKED)
-                ToggleBtGuard();
+                ToggleSelectedMappingBtGuard();
+            return 0;
+        case IDC_NOTIFYAPPLY:
+            if (HIWORD(wParam) == BN_CLICKED)
+                ApplyNotifyScriptToSelected();
+            return 0;
+        case IDC_PORTCHECK_BTN:
+            if (HIWORD(wParam) == BN_CLICKED)
+                StartPortCheck();
             return 0;
         case IDC_CLEARLOG:
             if (HIWORD(wParam) == BN_CLICKED)
